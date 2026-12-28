@@ -1,11 +1,9 @@
-name: Auto-Patch & Build F-Droid (minuteries MAJ)
+name: Auto-Patch & Build F-Droid (minuteries MAJ & root silencieux)
 
 on:
   schedule:
-    # 10h01 à Paris toute l'année : 08:01 UTC en heure d'été, 09:01 UTC en heure d'hiver.
-    # Le job « check » ne garde que le cron correspondant au décalage horaire du jour.
-    - cron: '1 8 * * *'
-    - cron: '1 9 * * *'
+    - cron: '1 10 * * *'
+      timezone: 'Europe/Paris'
   workflow_dispatch:
     inputs:
       upstream_tag:
@@ -18,7 +16,7 @@ on:
         required: false
         default: 'auto'
         type: choice
-        options: [auto, minor, patch, none]
+        options: [auto, minor, patch]
       force_build:
         description: "Reconstruire même si la version officielle est déjà construite"
         required: false
@@ -29,18 +27,17 @@ concurrency:
   group: fdroid-timer-patch
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  actions: write
+permissions: {}
 
 env:
   APP_NAME: "F-Droid"
   APK_PREFIX: "fdroid"
+  EXPECTED_PACKAGE: "org.fdroid.fdroid.timer"
   UPSTREAM_KIND: "git-tags"
   UPSTREAM_REPO: ""
   UPSTREAM_GIT: "https://gitlab.com/fdroid/fdroidclient.git"
   UPSTREAM_WEB: "https://gitlab.com/fdroid/fdroidclient/-/tags"
-  GRADLE_TEST_TASKS: ":app:testFullDefaultDebugUnitTest"
+  GRADLE_TEST_TASKS: ":app:ktfmtCheck :app:testFullDefaultDebugUnitTest :app:compileFullDefaultDebugAndroidTestKotlin"
   GRADLE_ASSEMBLE_TASK: ":app:assembleFullDefaultRelease"
   APK_OUTPUT_DIR: "app/build/outputs/apk/fullDefault/release"
   EXPECTED_CERT_SHA256: "6a06af7388b2dfae619c129b72dde7f005a6b8794384eed716d124a952dfe15a"
@@ -49,48 +46,25 @@ jobs:
   check:
     name: Vérifier la dernière version officielle
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       should_build: ${{ steps.plan.outputs.should_build }}
+      reconcile_state: ${{ steps.plan.outputs.reconcile_state }}
       upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
       patch_version: ${{ steps.plan.outputs.patch_version }}
       build_index: ${{ steps.plan.outputs.build_index }}
       release_tag: ${{ steps.plan.outputs.release_tag }}
       release_title: ${{ steps.plan.outputs.release_title }}
       apk_name: ${{ steps.plan.outputs.apk_name }}
+      last_version_code: ${{ steps.plan.outputs.last_version_code }}
     steps:
-      - name: Filtre horaire (10h heure de Paris)
-        id: gate
-        env:
-          EVENT: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          if [ "$EVENT" != "schedule" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          case "$(TZ=Europe/Paris date +%z)" in
-            +0200) WANT='1 8 * * *' ;;
-            *)     WANT='1 9 * * *' ;;
-          esac
-          if [ "$SCHEDULE" = "$WANT" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Cron « $SCHEDULE » ignoré (aujourd'hui 10h Paris = « $WANT »)."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Garder le workflow planifié actif (GitHub le désactive après 60 j sans activité)
-        if: steps.gate.outputs.run == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/auto-patch-build.yml/enable"
-
-      - uses: actions/checkout@v4
-        if: steps.gate.outputs.run == 'true'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Décider s'il faut construire
         id: plan
-        if: steps.gate.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
@@ -98,28 +72,44 @@ jobs:
           INPUT_FORCE_BUILD: ${{ inputs.force_build || 'false' }}
         run: python3 scripts/plan.py
 
-  build-and-release:
-    name: Patch, tests, build & release (${{ needs.check.outputs.release_title }})
+  build-test:
+    name: Patch, ktfmt, tests & build (${{ needs.check.outputs.release_title }})
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      version_code: ${{ steps.ver.outputs.code }}
+      version_name: ${{ steps.ver.outputs.name }}
+      upstream_sha: ${{ steps.clone.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cloner le code officiel (${{ needs.check.outputs.upstream_tag }})
+        id: clone
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
         run: |
-          git clone --depth 1 --branch "${{ needs.check.outputs.upstream_tag }}" "$UPSTREAM_GIT" upstream
+          git clone --depth 1 --branch "$UPSTREAM_TAG" "$UPSTREAM_GIT" upstream
+          SHA="$(git -C upstream rev-parse HEAD)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Commit amont : $SHA"
 
       - name: Appliquer le patch
         run: bash scripts/apply_patch.sh upstream
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
 
       - name: Accepter les licences Android SDK
         run: |
@@ -129,63 +119,156 @@ jobs:
             yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           fi
 
-      - name: Calculer versionCode / versionName
+      - name: Calculer et vérifier versionCode / versionName
         id: ver
         working-directory: upstream
+        env:
+          BUILD_INDEX: ${{ needs.check.outputs.build_index }}
+          PATCH_VERSION: ${{ needs.check.outputs.patch_version }}
+          LAST_VERSION_CODE: ${{ needs.check.outputs.last_version_code }}
         run: |
           CODE="$(grep -m1 -Eo 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | grep -Eo '[0-9]+')"
           NAME="$(grep -m1 -Eo 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | sed -E 's/.*"([^"]+)"/\1/')"
           [ -n "$CODE" ] && [ -n "$NAME" ] || { echo "versionCode/versionName introuvables" >&2; exit 1; }
-          PATCH_CODE=$(( CODE * 100 + ${{ needs.check.outputs.build_index }} ))
-          PATCH_NAME="${NAME}-patch-v${{ needs.check.outputs.patch_version }}"
+          PATCH_CODE=$(( CODE * 100 + BUILD_INDEX ))
+          PATCH_NAME="${NAME}-patch-v${PATCH_VERSION}"
           echo "Amont : $NAME ($CODE) -> patché : $PATCH_NAME ($PATCH_CODE)"
+          if [ -n "$LAST_VERSION_CODE" ] && [ "$LAST_VERSION_CODE" -gt 0 ] && [ "$PATCH_CODE" -le "$LAST_VERSION_CODE" ]; then
+            echo "ERREUR : versionCode non croissant ($PATCH_CODE <= $LAST_VERSION_CODE)" >&2
+            exit 1
+          fi
           echo "code=$PATCH_CODE" >> "$GITHUB_OUTPUT"
           echo "name=$PATCH_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Tests unitaires
+      - name: Formatage, tests unitaires et compilation androidTest
         working-directory: upstream
         run: ./gradlew --no-daemon $GRADLE_TEST_TASKS
 
-      - name: Compiler l'APK release
+      - name: Compiler l'APK release non signé
         working-directory: upstream
+        env:
+          PATCH_CODE: ${{ steps.ver.outputs.code }}
+          PATCH_NAME: ${{ steps.ver.outputs.name }}
         run: |
           ./gradlew --no-daemon "$GRADLE_ASSEMBLE_TASK" \
-            -PpatchVersionCode="${{ steps.ver.outputs.code }}" \
-            -PpatchVersionName="${{ steps.ver.outputs.name }}"
+            -PpatchVersionCode="$PATCH_CODE" \
+            -PpatchVersionName="$PATCH_NAME"
 
-      - name: Signer l'APK
+      - name: Isoler l'APK non signé
+        run: |
+          mapfile -t APKS < <(find "upstream/$APK_OUTPUT_DIR" -maxdepth 2 -type f -name '*-unsigned.apk' | sort)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "ERREUR : attendu exactement 1 APK non signé dans upstream/$APK_OUTPUT_DIR, trouvé ${#APKS[@]} :" >&2
+            printf '  %s\n' "${APKS[@]}" >&2
+            exit 1
+          fi
+          mkdir -p unsigned-dist
+          cp "${APKS[0]}" unsigned-dist/app-release-unsigned.apk
+          ls -lh unsigned-dist/app-release-unsigned.apk
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-apk
+          path: unsigned-dist/app-release-unsigned.apk
+          retention-days: 1
+
+  sign-and-publish:
+    name: Signer et publier (${{ needs.check.outputs.release_title }})
+    needs: [check, build-test]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-apk
+          path: unsigned-dist
+
+      - name: Signer et vérifier l'APK
+        id: sign
         env:
           KEY_JKS: ${{ secrets.KEY_JKS }}
           ALIAS: ${{ secrets.ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          APK_NAME: ${{ needs.check.outputs.apk_name }}
+          EXPECTED_VERSION_CODE: ${{ needs.build-test.outputs.version_code }}
+          EXPECTED_VERSION_NAME: ${{ needs.build-test.outputs.version_name }}
         run: |
-          UNSIGNED="$(find "upstream/$APK_OUTPUT_DIR" -name '*-unsigned.apk' | head -n 1)"
-          [ -f "$UNSIGNED" ] || { echo "APK non signé introuvable dans upstream/$APK_OUTPUT_DIR" >&2; exit 1; }
           mkdir -p dist
-          bash scripts/sign_apk.sh "$UNSIGNED" "dist/${{ needs.check.outputs.apk_name }}"
-          BT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
-          "$BT/aapt2" dump badging "dist/${{ needs.check.outputs.apk_name }}" | head -n 1
-          (cd dist && sha256sum "${{ needs.check.outputs.apk_name }}" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          bash scripts/sign_apk.sh unsigned-dist/app-release-unsigned.apk "dist/$APK_NAME"
+          (cd dist && sha256sum "$APK_NAME" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          APK_SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
 
-      - name: Publier la release GitHub et mettre à jour state.json
+      - name: Publier la release GitHub (brouillon vérifié puis publication)
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ needs.build-test.outputs.upstream_sha }}
+          PATCH_VERSION: ${{ needs.check.outputs.patch_version }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          RELEASE_TITLE: ${{ needs.check.outputs.release_title }}
+          APK_NAME: ${{ needs.check.outputs.apk_name }}
+          VERSION_CODE: ${{ needs.build-test.outputs.version_code }}
+          VERSION_NAME: ${{ needs.build-test.outputs.version_name }}
+        run: |
+          DRAFT_IDS="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq ".[] | select(.draft == true and (.tag_name == \"$RELEASE_TAG\" or .name == \"$RELEASE_TITLE\")) | .id" || true)"
+          for id in $DRAFT_IDS; do
+            echo "Suppression du brouillon orphelin #$id"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$id"
+          done
+
+          cat > notes.md <<EOF
+          **$APP_NAME $UPSTREAM_TAG** officiel + patch **v$PATCH_VERSION**.
+
+          - Minuteries indépendantes pour la recherche et l'installation automatique des mises à jour (≥ 15 min) + mode « Juste après chaque recherche ».
+          - Conditions de réseau (Wi-Fi / réseau non facturé ou tout réseau), charge et inactivité configurables.
+          - Installateur root silencieux facultatif (\`su\` + \`/system/bin/pm install\`, compatible Magisk / KernelSU / APatch), désactivé par défaut, exclu d'Android Auto Backup, avec vérification de l'accès root et intégrité SHA-256 + manifeste.
+          - Désinstallation toujours confirmée par Android (\`ACTION_DELETE\`).
+          - Version officielle : $UPSTREAM_WEB/$UPSTREAM_TAG (\`${UPSTREAM_SHA:0:12}\`)
+          - Paquet : \`$EXPECTED_PACKAGE\` — versionName : \`$VERSION_NAME\` — versionCode : \`$VERSION_CODE\`
+          - Certificat de signature (SHA-256) : \`$EXPECTED_CERT_SHA256\`
+          EOF
+
+          gh release create "$RELEASE_TAG" \
+            "dist/$APK_NAME" dist/SHA256SUMS.txt \
+            --title "$RELEASE_TITLE" \
+            --notes-file notes.md \
+            --target "$(git rev-parse HEAD)" \
+            --draft
+
+          ASSETS="$(gh release view "$RELEASE_TAG" --json assets -q '.assets[].name')"
+          echo "$ASSETS" | grep -Fxq "$APK_NAME"
+          echo "$ASSETS" | grep -Fxq "SHA256SUMS.txt"
+
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+
+      - name: Mettre à jour state.json après publication réussie
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ needs.build-test.outputs.upstream_sha }}
           PATCH_VERSION: ${{ needs.check.outputs.patch_version }}
           BUILD_INDEX: ${{ needs.check.outputs.build_index }}
           RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
           RELEASE_TITLE: ${{ needs.check.outputs.release_title }}
-          APK_NAME: ${{ needs.check.outputs.apk_name }}
-          VERSION_CODE: ${{ steps.ver.outputs.code }}
-          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          VERSION_CODE: ${{ needs.build-test.outputs.version_code }}
+          APK_SHA256: ${{ steps.sign.outputs.apk_sha256 }}
         run: |
           python3 - <<'PY'
           import json, os
           state = {
               "last_upstream_tag": os.environ["UPSTREAM_TAG"],
+              "last_upstream_sha": os.environ["UPSTREAM_SHA"],
               "patch_version": os.environ["PATCH_VERSION"],
               "build_index": int(os.environ["BUILD_INDEX"]),
+              "last_version_code": int(os.environ["VERSION_CODE"]),
+              "last_release_tag": os.environ["RELEASE_TAG"],
+              "last_apk_sha256": os.environ["APK_SHA256"],
           }
           with open("state.json", "w", encoding="utf-8") as f:
               json.dump(state, f, indent=2)
@@ -197,16 +280,58 @@ jobs:
           git commit -m "chore: $RELEASE_TITLE" || echo "state.json inchangé"
           git push
 
-          cat > notes.md <<EOF
-          **$APP_NAME $UPSTREAM_TAG** officiel + patch **v$PATCH_VERSION** (minuteries séparées recherche / installation auto).
+  reconcile-state:
+    name: Réconcilier state.json (${{ needs.check.outputs.release_tag }})
+    needs: check
+    if: needs.check.outputs.reconcile_state == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-          - Version officielle : $UPSTREAM_WEB/$UPSTREAM_TAG
-          - versionName : \`$VERSION_NAME\` — versionCode : \`$VERSION_CODE\`
-          - Certificat de signature (SHA-256) : \`$EXPECTED_CERT_SHA256\`
-          EOF
-          gh release create "$RELEASE_TAG" \
-            "dist/$APK_NAME" dist/SHA256SUMS.txt \
-            --title "$RELEASE_TITLE" \
-            --notes-file notes.md \
-            --target "$(git rev-parse HEAD)" \
-            --latest
+      - name: Mettre à jour state.json depuis la release déjà publiée
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          PATCH_VERSION: ${{ needs.check.outputs.patch_version }}
+          BUILD_INDEX: ${{ needs.check.outputs.build_index }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          RELEASE_TITLE: ${{ needs.check.outputs.release_title }}
+          APK_NAME: ${{ needs.check.outputs.apk_name }}
+        run: |
+          TMP_SUM="$(mktemp -d)"
+          trap 'rm -rf "$TMP_SUM"' EXIT
+          gh release download "$RELEASE_TAG" --pattern "SHA256SUMS.txt" --dir "$TMP_SUM"
+          APK_SHA256="$(awk '{print $1}' "$TMP_SUM/SHA256SUMS.txt")"
+          UPSTREAM_SHA="$(git ls-remote "$UPSTREAM_GIT" "refs/tags/${UPSTREAM_TAG}^{}" "refs/tags/${UPSTREAM_TAG}" | awk 'NR==1{first=$1} /\^\{\}$/{peeled=$1} END{print (peeled ? peeled : first)}')"
+          export APK_SHA256 UPSTREAM_SHA
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          body = subprocess.check_output(
+              ["gh", "release", "view", os.environ["RELEASE_TAG"], "--json", "body", "-q", ".body"],
+              text=True,
+          )
+          m_code = re.search(r"versionCode\s*:\s*`(\d+)`", body)
+          with open("state.json", encoding="utf-8") as f:
+              state = json.load(f)
+          state["last_upstream_tag"] = os.environ["UPSTREAM_TAG"]
+          if os.environ.get("UPSTREAM_SHA"):
+              state["last_upstream_sha"] = os.environ["UPSTREAM_SHA"]
+          state["patch_version"] = os.environ["PATCH_VERSION"]
+          state["build_index"] = int(os.environ["BUILD_INDEX"])
+          state["last_release_tag"] = os.environ["RELEASE_TAG"]
+          if m_code:
+              state["last_version_code"] = int(m_code.group(1))
+          if os.environ.get("APK_SHA256"):
+              state["last_apk_sha256"] = os.environ["APK_SHA256"]
+          with open("state.json", "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2)
+              f.write("\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git commit -m "chore: reconcile state.json for $RELEASE_TITLE" || echo "state.json inchangé"
+          git push

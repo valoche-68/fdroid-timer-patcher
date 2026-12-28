@@ -1,0 +1,84 @@
+name: Valider le patch F-Droid (sans publication)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - 'patch-base.json'
+      - '.github/workflows/**'
+  pull_request:
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - 'patch-base.json'
+      - '.github/workflows/**'
+
+permissions: {}
+
+env:
+  UPSTREAM_GIT: "https://gitlab.com/fdroid/fdroidclient.git"
+  EXPECTED_PACKAGE: "org.fdroid.fdroid.timer"
+
+jobs:
+  validate:
+    name: Syntaxe, application du patch, ktfmt, tests et build non signé
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Vérifier les scripts Shell et Python
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+          python3 -m py_compile scripts/plan.py scripts/test_plan.py
+          PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Cloner le tag de base et appliquer le patch
+        run: |
+          BASE_TAG="$(python3 -c 'import json; print(json.load(open("patch-base.json"))["base_tag"])')"
+          BASE_SHA="$(python3 -c 'import json; print(json.load(open("patch-base.json"))["base_sha"])')"
+          git clone --depth 1 --branch "$BASE_TAG" "$UPSTREAM_GIT" upstream
+          GOT_SHA="$(git -C upstream rev-parse HEAD)"
+          [ "$GOT_SHA" = "$BASE_SHA" ] || { echo "ERREUR : SHA amont inattendu ($GOT_SHA != $BASE_SHA)" >&2; exit 1; }
+          bash scripts/apply_patch.sh upstream
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+
+      - name: Accepter les licences Android SDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -name sdkmanager \( -type f -o -type l \) 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Exécuter ktfmt, tests unitaires, compilation androidTest et APK release non signé
+        working-directory: upstream
+        run: |
+          ./gradlew --no-daemon :app:ktfmtCheck :app:testFullDefaultDebugUnitTest \
+            :app:compileFullDefaultDebugAndroidTestKotlin :app:assembleFullDefaultRelease \
+            -PpatchVersionCode=999999999 -PpatchVersionName=ci-validation
+
+      - name: Vérifier les métadonnées de l'APK non signé
+        run: |
+          mapfile -t APKS < <(find upstream/app/build/outputs/apk/fullDefault/release -maxdepth 2 -type f -name '*-unsigned.apk' | sort)
+          [ "${#APKS[@]}" -eq 1 ] || { echo "Attendu 1 APK non signé, trouvé ${#APKS[@]}" >&2; exit 1; }
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
+          BADGING="$("$BT/aapt2" dump badging "${APKS[0]}" | awk 'NR==1 { print }')"
+          echo "$BADGING"
+          echo "$BADGING" | grep -Fq "name='${EXPECTED_PACKAGE}'"
+          echo "$BADGING" | grep -Fq "versionCode='999999999'"
+          echo "$BADGING" | grep -Fq "versionName='ci-validation'"

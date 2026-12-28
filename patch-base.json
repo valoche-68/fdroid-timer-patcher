@@ -1,0 +1,5 @@
+{
+  "base_tag": "2.0.3",
+  "base_sha": "522dd82fa60ac52b31cccf9a457707477a3ce238",
+  "patch_file": "patches/fdroid-timer.patch"
+}
